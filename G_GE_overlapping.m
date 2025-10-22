@@ -1,0 +1,121 @@
+clc
+clear all
+close all
+%%
+initialize_GE
+%% Source = burst
+tone_burst_freq = 2.8*1e6;          % [Hz] (1.7~4.2)
+tone_burst_cycles = 3;%2.5 2
+sampling_freq = 1/kgrid.dt;     % [Hz] 
+element_spacing = dx;           % [m]   
+base_pulse = toneBurst(sampling_freq, tone_burst_freq, tone_burst_cycles);
+numelements = num_elements;
+%% encoding matrix C
+pulse_length = length(base_pulse);
+code_length = 5;
+
+%% transform TX to fourier domain
+
+Nt=kgrid.Nt;
+TW_zero_padding = zeros(Nt,1);
+TW_zero_padding(1:pulse_length) =base_pulse;
+tw_fft =fft(TW_zero_padding);
+TW_fft = [tw_fft(Nt/2+2:end) ;tw_fft(1:Nt/2+1)];
+
+fs = 1/kgrid.dt; %sampling frequency
+f0 = tone_burst_freq;  %transducer frequency
+f_vector = fs*(-(Nt/2-1):(Nt/2))/Nt;
+
+f_min = f0 - f0 *.3;
+f_max = f0 + f0 *.3;
+
+f_index = find (f_vector >= f_min & f_vector <= f_max);
+
+f_vector = f_vector(f_index); %frequnecy index 
+f_vector = single(f_vector);
+TW_fft = TW_fft(f_index); %
+
+L = length(f_index);
+%%
+phase = zeros(L,code_length,1);
+for i = 1:code_length
+    phase(:,i) = exp(-1i*2*pi*f_vector'*(kgrid.dt*(i-1)*pulse_length));  
+end
+%%
+p = TW_fft.*phase;
+p = single(p);
+%% Reduce image region
+Nx_image=400;%431;%389;%260;%204;
+Ny_image=366;%200;%315;%630;%366;%240;%238;
+
+%% (Delay model)
+downsample_rate =6;
+down_x = downsample((1:Nx_image),downsample_rate);
+down_y = downsample((1:Ny_image),downsample_rate);
+% M = Nx_image*Ny_image;
+M = length(down_x)*length(down_y);
+
+DELAY = zeros(L,numelements,M,'single'); 
+R = zeros(numelements,M);
+angle = zeros(numelements,M);
+nx_origin = 624;%587;%442;%200;%252;%169;200-
+ny_origin =82;%137;%139;
+
+[tx,ty] = find(source.p_mask ==1);
+%coordinates of tx element
+nx_tx = tx - nx_origin;
+ny_tx = ty - ny_origin;
+
+m=1;
+for nx= down_x
+    for ny= down_y
+        for j =1:numelements
+            Dt = sqrt((nx - nx_tx(j))^2+(ny-ny_tx(2 +(j-1)*element_width))^2)*dx;
+            tof = Dt /c0;
+            angle(j,m) = (abs(nx - nx_tx(j))*dx)/Dt;
+            R(j,m) = Dt;
+            DELAY(:,j,m) = exp(-1i*2*pi*f_vector'*tof);  
+        end
+        m=m+1;
+    end
+end
+
+%% bulding transmit green function
+g_transmit = permute(DELAY,[3,2,1]);
+% g_transmit = reshape(g_transmit,size(g_transmit,1),[],1);
+%% buiding receive model
+g_receive = permute(DELAY,[2,3,1]);
+for j = 1:numelements
+    SPR = (angle(j,:))./(4*pi*(R(j,:)));
+    g_receive(j,:,:) = SPR'.*squeeze(g_receive(j,:,:));
+end
+% g_receive = permute(g_receive,[1,3,2]);
+% g_receive = reshape(g_receive,[],size(g_receive,3),1);
+%% generate model matrix for all sensors
+g_transmit = gpuArray(g_transmit);
+g_receive = gpuArray(g_receive);
+p = gpuArray(p);
+c_num = numelements*code_length;
+A_tr = gpuArray(zeros(c_num,c_num,'single'));
+for i = 1:c_num
+    O_c = gpuArray(zeros(numelements,code_length,'single'));
+    O_c(i) = 1;
+    G_1 = makeG(g_receive,g_transmit,O_c,p,L,numelements,M);
+    G_1 = permute(G_1,[1,3,2]);
+    G_1 = reshape(G_1,[],size(G_1,3),1);
+    G_1 = G_1';
+    for j = i:c_num
+        O_c = gpuArray(zeros(numelements,code_length,'single'));
+        O_c(j) = 1;
+        G_2 = makeG(g_receive,g_transmit,O_c,p,L,numelements,M);
+
+        G_2 = permute(G_2,[1,3,2]);
+        G_2 = reshape(G_2,[],size(G_2,3),1);
+        A = mtimesx(G_1, G_2, 'SPEEDOMP');
+        A_tr(i,j) = trace(A);
+        A_tr(j,i) = A_tr(i,j);
+    end
+    i
+end
+%% finding the eigenvalues
+A_tr = gather(A_tr);
